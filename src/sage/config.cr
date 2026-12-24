@@ -1,10 +1,13 @@
 require "yaml"
 require "markd"
+require "uri"
 
 module Sage
   class Config
     getter title : String
     getter base_url : String
+    # The path of `base_url`, with a slash at both ends.
+    getter base_path : String
     # Theme names, highest priority first. Each lives in themes/<name>/.
     getter themes : Array(String)
     getter themes_dir : String
@@ -31,14 +34,15 @@ module Sage
     DEFAULT_TAXONOMIES = ["tags", "categories"]
 
     def initialize(@root : String, data : FrontMatter::Data = FrontMatter::Data.new) # ameba:disable Metrics/CyclomaticComplexity
-      @title = data["title"]?.try(&.as_s?) || ""
+      @title = Values.text?(data["title"]?) || ""
       @base_url = normalize_base_url(data["base_url"]?.try(&.as_s?) || "/")
-      @permalinks = data["permalinks"]?.try(&.as_h?).try { |h| h.to_h { |k, v| {k.to_s, v.as_s} } } || {} of String => String
+      @base_path = path_of(@base_url)
+      @permalinks = data["permalinks"]?.try(&.as_h?).try(&.to_h { |k, v| {k.to_s, v.raw.to_s} }) || {} of String => String
       @cascade = data["cascade"]?.try(&.as_h?).try(&.to_h { |k, v| {k.to_s, v} }) || FrontMatter::Data.new
       @highlight_theme = "default-dark"
       @highlight_dark_theme = nil
       @line_numbers = false
-      @taxonomies = data["taxonomies"]?.try(&.as_a?).try(&.map(&.as_s)) || DEFAULT_TAXONOMIES
+      @taxonomies = data["taxonomies"]?.try(&.as_a?).try(&.map(&.raw.to_s)) || DEFAULT_TAXONOMIES
       @content_dir = File.join(@root, data["content_dir"]?.try(&.as_s?) || "content")
       @layouts_dir = File.join(@root, data["layouts_dir"]?.try(&.as_s?) || "layouts")
       @static_dir = File.join(@root, data["static_dir"]?.try(&.as_s?) || "static")
@@ -79,7 +83,11 @@ module Sage
       data = FrontMatter::Data.new
       if File.exists?(path)
         parsed = YAML.parse(File.read(path))
-        parsed.as_h?.try &.each { |k, v| data[k.to_s] = v }
+        if hash = parsed.as_h?
+          hash.each { |k, v| data[k.to_s] = v }
+        elsif !parsed.raw.nil?
+          raise Error.new("#{file}: must be a mapping")
+        end
       end
       new(root, data)
     rescue e : YAML::ParseException
@@ -88,6 +96,7 @@ module Sage
 
     def base_url=(url : String)
       @base_url = normalize_base_url(url)
+      @base_path = path_of(@base_url)
     end
 
     # `markdown:` block: boolean markd options by name, plus `highlight`
@@ -123,6 +132,17 @@ module Sage
 
     private def normalize_base_url(url : String) : String
       url.ends_with?('/') ? url : url + "/"
+    end
+
+    # Goes into html, css and scripts as it is, so what could end a string
+    # there is encoded.
+    private def path_of(base_url : String) : String
+      path = URI.parse(base_url).path
+      parts = path.starts_with?('/') ? path.split('/', remove_empty: true) : [] of String
+      return "/" if parts.empty?
+      "/#{parts.join('/')}/".gsub(/[^A-Za-z0-9_.~!$*+,;=:@%\/-]/) { |c| URI.encode_path(c) }
+    rescue e : URI::Error
+      raise Error.new("base_url #{base_url}: #{e.message}", cause: e)
     end
   end
 end

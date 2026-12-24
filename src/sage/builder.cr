@@ -11,16 +11,37 @@ module Sage
     def self.build(root : String, drafts : Bool = false, clean : Bool = false, touch : Bool = false,
                    base_url : String? = nil, log : IO = STDERR) : Site
       r = renderer(root, drafts, base_url, touch)
-      FileUtils.rm_rf(r.output_dir) if clean && Dir.exists?(r.output_dir)
-      total = r.build
+      protect_sources(r.site.config, "--clean would delete it") if clean
+      total = r.build(clean)
       log.puts "#{r.site.pages.size} pages, #{total} files in #{r.output_dir}: #{r.changed} written, #{r.unchanged} unchanged#{touch ? " (touched)" : ""}"
       r.site
+    end
+
+    # `--clean` deletes the whole output directory, and `orphans` is there
+    # to have what it lists deleted, so refuse both when the site itself is
+    # in the output directory, as with `output_dir: .`.
+    private def self.protect_sources(config : Config, danger : String)
+      output = real_path(config.output_dir)
+      sources = [config.root, config.content_dir, config.themes_dir] +
+                config.layout_dirs + config.static_dirs + config.data_dirs
+      sources.each do |dir|
+        next unless "#{real_path(dir)}/".starts_with?("#{output.rchop('/')}/")
+        raise Error.new("#{dir} is inside the output directory #{config.output_dir}; #{danger}")
+      end
+    end
+
+    private ORPHANS = "its files would be listed as orphans"
+
+    private def self.real_path(path : String) : String
+      File.exists?(path) ? File.realpath(path) : File.expand_path(path)
     end
 
     # Files in the output directory that the site would not produce.
     # Computed from the site graph; nothing is rendered or written.
     def self.orphans(root : String, drafts : Bool = false, base_url : String? = nil) : Array(String)
-      renderer(root, drafts, base_url).orphans
+      r = renderer(root, drafts, base_url)
+      protect_sources(r.site.config, ORPHANS)
+      r.orphans
     end
 
     # The plan against the files under *dir*, the output directory when
@@ -28,6 +49,7 @@ module Sage
     def self.diff(root : String, dir : String? = nil, ignore : Array(String) = [] of String, strict : Bool = false,
                   drafts : Bool = false, base_url : String? = nil) : Renderer::Diff
       r = renderer(root, drafts, base_url)
+      protect_sources(r.site.config, ORPHANS) unless dir
       r.diff(dir || r.output_dir, ignore, strict)
     end
 

@@ -3,9 +3,12 @@ require "http/server"
 module Sage
   # Development server: serves the output directory (index.html for
   # directories), rebuilds when a source file changes, and reloads open
-  # browser tabs after each rebuild via a small injected script.
+  # browser tabs after each rebuild via a small injected script. A site whose
+  # `base_url` has a path is served below that path, as it will be once
+  # deployed, so that a link which lacks it fails here too.
   class Server
     @generation = 0
+    @base_path = "/"
 
     def initialize(@root : String, @port : Int32 = 1313, @drafts : Bool = false, @base_url : String? = nil)
     end
@@ -13,45 +16,65 @@ module Sage
     def run
       config = Config.load(@root)
       outdir = config.output_dir
+      before = fingerprint(config) # so that an edit during the build counts
       rebuild
 
-      handler = Handler.new(outdir, -> { @generation })
-      server = HTTP::Server.new([HTTP::LogHandler.new, handler])
+      handler = Handler.new(outdir, -> { @generation }, -> { @base_path })
+      server = HTTP::Server.new([Logger.new, handler])
       address = server.bind_tcp("127.0.0.1", @port)
-      STDERR.puts "serving #{outdir} at http://#{address}"
-      spawn watch(config)
+      STDERR.puts "serving #{outdir} at http://#{address}#{@base_path}"
+      spawn watch(config, before)
       server.listen
     end
 
     private def rebuild
-      Builder.build(@root, drafts: @drafts, base_url: @base_url || "http://127.0.0.1:#{@port}/")
+      base_url = @base_url || "http://127.0.0.1:#{@port}#{Config.load(@root).base_path}"
+      @base_path = Builder.build(@root, drafts: @drafts, base_url: base_url).config.base_path
       @generation += 1
-    rescue e : Error
+    rescue e
+      # Whatever it was, keep serving and watching: the next edit may fix it.
       STDERR.puts "build failed: #{e.message}"
     end
 
-    private def watch(config : Config)
-      last = fingerprint(config)
+    private def watch(config : Config, last : UInt64)
       loop do
         sleep 1.second
         now = fingerprint(config)
         next if now == last
-        last = now
         STDERR.puts "change detected, rebuilding"
+        # The configuration says which directories to watch.
+        config = reload(config)
+        last = fingerprint(config)
         rebuild
       end
+    end
+
+    private def reload(config : Config) : Config
+      Config.load(@root)
+    rescue
+      config # rebuilding reports the error
     end
 
     private def fingerprint(config : Config) : UInt64
       h = 0_u64
       dirs = [config.content_dir] + config.layout_dirs + config.static_dirs + config.data_dirs
       files = [File.join(@root, "config.yml")]
-      dirs.each { |d| files.concat(Dir.glob(File.join(d, "**", "*"))) if Dir.exists?(d) }
+      dirs.each { |d| Files.list(d).each { |rel| files << File.join(d, rel) } }
       files.each do |f|
         info = File.info?(f) || next
         h = h &* 31 &+ f.hash &+ info.modification_time.to_unix_ns.to_u64! &+ info.size
       end
       h
+    rescue File::Error
+      0_u64 # unreadable for now; differs again once it can be read
+    end
+
+    # Every open tab asks for the generation once a second; logging that
+    # would bury the build's own messages.
+    class Logger < HTTP::LogHandler
+      def call(context)
+        context.request.path == Handler::RELOAD_PATH ? call_next(context) : super
+      end
     end
 
     class Handler
@@ -59,7 +82,7 @@ module Sage
 
       RELOAD_PATH = "/__sage/generation"
 
-      def initialize(@dir : String, @generation : -> Int32)
+      def initialize(@dir : String, @generation : -> Int32, @base_path : -> String = -> { "/" })
       end
 
       def call(context)
@@ -70,15 +93,36 @@ module Sage
           return
         end
 
-        rel = URI.decode(req).lchop('/')
-        path = File.expand_path(rel, @dir)
-        unless path.starts_with?(@dir)
+        rel = URI.decode(req).lstrip('/')
+        if rel.includes?('\0')
+          context.response.respond_with_status(:bad_request)
+          return
+        end
+        base = @base_path.call
+        return context.response.redirect(base) if rel.empty? && base != "/"
+        unless rel = below(base, rel)
+          context.response.respond_with_status(:not_found)
+          return
+        end
+        serve(context, req, File.expand_path(rel, @dir))
+      end
+
+      # What is left of *rel* below the path of the site, nil when it is
+      # not there. That path without its slash is the site's directory too.
+      private def below(base : String, rel : String) : String?
+        base = URI.decode(base).lchop('/')
+        "#{rel}/" == base ? "" : rel.lchop?(base)
+      end
+
+      private def serve(context : HTTP::Server::Context, req : String, path : String)
+        unless path == @dir || path.starts_with?(@dir + "/")
           context.response.respond_with_status(:forbidden)
           return
         end
         if File.directory?(path)
           unless req.ends_with?('/')
-            context.response.redirect(req + "/")
+            query = context.request.query.try { |q| "?#{q}" }
+            context.response.redirect("/#{req.lstrip('/')}/#{query}")
             return
           end
           path = File.join(path, "index.html")

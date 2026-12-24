@@ -12,9 +12,16 @@ module Sage
     getter? drafts : Bool
     # data/*.yml|yaml|json, nested by directory, as site.data.<name>
     getter data = FrontMatter::Data.new
+    # Whether the graph is complete. From then on neither it nor any front
+    # matter changes, so what is derived from them can be kept.
+    getter? loaded = false
 
     @by_dir = {} of String => Page
     @term_index = {} of String => Hash(String, Page)
+    @by_name : Hash(String, Array(Page))?
+    @regular_pages : Array(Page)?
+    # Template values that are expensive to convert, by attribute name.
+    @values = {} of String => Crinja::Value
 
     # A scanned content directory, before classification.
     private class Tree
@@ -49,9 +56,14 @@ module Sage
 
       load_data
       tree = scan(dir, "")
-      home = tree.page? ? real_page(tree, nil) : nil
-      @home = home || register(Page.new(self, "", Page::Kind::List))
-      populate(tree, @home)
+      draft = draft_default(@config.cascade["draft"]?, false)
+      if tree.page?
+        home = index_page(tree)
+        draft = draft_default(home, draft)
+        home = nil if skip?(home, draft)
+      end
+      @home = register(home || Page.new(self, "", Page::Kind::List))
+      populate(tree, @home, draft)
       # Taxonomies are built from cascaded terms, and the pages they
       # synthesize need cascaded defaults in turn; the second pass only
       # touches pages that did not exist during the first.
@@ -59,20 +71,24 @@ module Sage
       build_taxonomies
       apply_cascade(@home, @config.cascade)
       assign_kinds_and_sort
+      link_neighbours
+      @loaded = true
     end
 
     # ---- data ------------------------------------------------------------
 
     private def load_data
       root = {} of YAML::Any => YAML::Any
-      @config.data_dirs.reverse_each { |dir| load_data_dir(dir, root) if Dir.exists?(dir) }
+      @config.data_dirs.reverse_each { |dir| load_data_dir(dir, root) }
       root.each { |k, v| @data[k.as_s] = v }
     end
 
     # Later calls override earlier ones file by file.
     private def load_data_dir(dir : String, root : Hash(YAML::Any, YAML::Any))
-      Dir.glob(File.join(dir, "**", "*.{yml,yaml,json}")).sort.each do |path|
-        segments = path[(dir.size + 1)..].sub(/\.(yml|yaml|json)$/, "").split('/')
+      Files.list(dir).each do |rel|
+        next unless rel =~ /\.(yml|yaml|json)\z/
+        path = File.join(dir, rel)
+        segments = $~.pre_match.split('/')
         hash = root
         segments[0...-1].each do |seg|
           key = YAML::Any.new(seg)
@@ -110,28 +126,34 @@ module Sage
     # ---- classification --------------------------------------------------
 
     # Fills a page directory: resources, single-file child pages, subtrees.
-    private def populate(tree : Tree, page : Page)
+    # *draft* is the cascaded default for `draft`, which has to be known
+    # here already: a draft is left out along with everything below it.
+    private def populate(tree : Tree, page : Page, draft : Bool)
       tree.files.each do |f|
         add_resource(page, File.join(tree.abs, f), f)
       end
       tree.page_files.each do |f|
-        add_single_file_page(page, File.join(tree.abs, f), tree.rel)
+        add_single_file_page(page, File.join(tree.abs, f), tree.rel, draft)
       end
       tree.subtrees.each do |sub|
         if sub.page?
-          child = real_page(sub, page)
-          populate(sub, child) if child
+          child = index_page(sub)
+          below = draft_default(child, draft)
+          next if skip?(child, below)
+          link(register(child), page)
+          populate(sub, child, below)
         elsif sub.has_pages?
           child = register Page.new(self, sub.rel, Page::Kind::List)
           link(child, page)
-          populate(sub, child)
+          populate(sub, child, draft)
         else
           add_resource_tree(page, sub)
         end
       end
     end
 
-    private def real_page(tree : Tree, parent : Page?) : Page?
+    # The page of a directory with index files, not yet in the graph.
+    private def index_page(tree : Tree) : Page
       variants = tree.index_files.map do |f|
         path = File.join(tree.abs, f)
         resolved = @registry.resolve(f)
@@ -143,21 +165,31 @@ module Sage
         raise Error.new("#{tree.abs}: more than one index file produces format #{dup}")
       end
       primary = variants.find { |v| v.format == "html" } || variants.first
-      page = Page.new(self, tree.rel, Page::Kind::Page, primary.data, variants)
-      return if page.draft? && !drafts?
-      register page
-      link(page, parent) if parent
-      page
+      Page.new(self, tree.rel, Page::Kind::Page, primary.data, variants)
     end
 
-    private def add_single_file_page(parent : Page, path : String, parent_rel : String)
+    # The cascaded default for `draft` at *page* and below it.
+    private def draft_default(page : Page, inherited : Bool) : Bool
+      draft_default(page.data["cascade"]?.try(&.as_h?).try(&.[YAML::Any.new("draft")]?), inherited)
+    end
+
+    private def draft_default(cascaded : YAML::Any?, inherited : Bool) : Bool
+      cascaded ? Values.flag?(cascaded) : inherited
+    end
+
+    private def skip?(page : Page, draft : Bool) : Bool
+      return false if drafts?
+      page.data.has_key?("draft") ? page.draft? : draft
+    end
+
+    private def add_single_file_page(parent : Page, path : String, parent_rel : String, draft : Bool)
       name = File.basename(path)
       resolved = @registry.resolve(name)
       base = resolved.base
       dir = parent_rel.empty? ? base : "#{parent_rel}/#{base}"
       data, body = FrontMatter.split(File.read(path), path)
       page = Page.new(self, dir, Page::Kind::Page, data, [Variant.new(path, resolved, data, body)])
-      return if page.draft? && !drafts?
+      return if skip?(page, draft_default(page, draft))
       register page
       link(page, parent)
     end
@@ -212,7 +244,7 @@ module Sage
         terms = {} of String => Array(Page)
         @pages.each do |p|
           next if p.synthetic?
-          p.term_values(tax).each { |t| (terms[t] ||= [] of Page) << p }
+          p.term_values(tax).uniq!.each { |t| (terms[t] ||= [] of Page) << p }
         end
         next if terms.empty?
 
@@ -223,11 +255,15 @@ module Sage
         index = @term_index[tax] = {} of String => Page
 
         terms.keys.sort!.each do |term|
-          dir = "#{tax}/#{Site.slugify(term)}"
+          slug = Site.slugify(term)
+          # Nothing but punctuation; dots alone would even name a directory.
+          slug = term.to_slice.hexstring if slug.delete('.').empty?
+          dir = "#{tax}/#{slug}"
           tp = @by_dir[dir]? || register(Page.new(self, dir, Page::Kind::List))
           tp.taxonomy = tax
           tp.term = term
-          tp.term_pages.concat(terms[term])
+          # Terms that differ only in case or punctuation share a page.
+          tp.term_pages.concat(terms[term]).uniq!
           link(tp, tax_page) unless tp.parent
           index[term] = tp
         end
@@ -239,8 +275,13 @@ module Sage
       terms.compact_map { |t| idx[t]? }
     end
 
+    # Text with nothing in it to make an ascii slug of, such as a tag in
+    # Japanese, keeps its letters instead: every such tag would otherwise
+    # end up on one page.
     def self.slugify(s : String) : String
-      s.downcase.gsub(/[^a-z0-9._-]+/, "-").strip('-')
+      s = s.downcase
+      slug = s.gsub(/[^a-z0-9._-]+/, "-").strip('-')
+      slug.empty? ? s.gsub(/[^\p{L}\p{M}\p{N}]+/, "-").strip('-') : slug
     end
 
     # ---- finishing -------------------------------------------------------
@@ -250,7 +291,17 @@ module Sage
       @pages.each do |p|
         p.kind = Page::Kind::List if !p.children.empty? || p.taxonomy
         p.sort_children!
-        p.term_pages.sort! { |a, b| (b.date || Time::UNIX_EPOCH) <=> (a.date || Time::UNIX_EPOCH) }
+        p.term_pages.sort_by!(&.age)
+      end
+    end
+
+    # Regular pages are chained in the order their parent lists them.
+    private def link_neighbours
+      @pages.each do |p|
+        p.children.select(&.kind.page?).each_cons_pair do |newer, older|
+          newer.prev = older
+          older.next = newer
+        end
       end
     end
 
@@ -261,7 +312,8 @@ module Sage
     end
 
     def regular_pages : Array(Page)
-      @pages.select(&.kind.page?)
+      return @pages.select(&.kind.page?) unless loaded?
+      @regular_pages ||= @pages.select(&.kind.page?)
     end
 
     # Top-level sections, excluding taxonomies.
@@ -279,9 +331,17 @@ module Sage
         return page
       end
       return if ref.includes?('/')
-      matches = @pages.select { |p| !p.dir.empty? && (p.slug == ref || File.basename(p.dir) == ref) }
+      matches = by_name[ref]? || return
       raise Error.new("ambiguous reference #{ref.inspect}: #{matches.map(&.url).join(", ")}") if matches.size > 1
       matches.first?
+    end
+
+    # Pages by slug and by directory name.
+    private def by_name : Hash(String, Array(Page))
+      @by_name ||= @pages.each_with_object({} of String => Array(Page)) do |p, index|
+        next if p.dir.empty?
+        {p.slug, File.basename(p.dir)}.to_a.uniq!.each { |name| (index[name] ||= [] of Page) << p }
+      end
     end
 
     private def find_by_path(ref : String) : Page?
@@ -301,9 +361,19 @@ module Sage
 
     def crinja_attribute(attr : Crinja::Value) : Crinja::Value
       name = attr.to_string
+      case name
+      when "params", "data", "pages", "regular_pages", "sections", "taxonomies"
+        @values[name] ||= attribute(name)
+      else
+        attribute(name)
+      end
+    end
+
+    private def attribute(name : String) : Crinja::Value
       value = case name
               when "title"         then @config.title
               when "base_url"      then @config.base_url
+              when "base_path"     then @config.base_path
               when "params"        then Values.dict(@config.params)
               when "data"          then Values.dict(@data)
               when "home"          then @home
@@ -326,7 +396,7 @@ module Sage
     def crinja_call(name : String) : Crinja::Callable | Crinja::Callable::Proc?
       case name
       when "page"
-        ->(args : Crinja::Arguments) { Crinja::Value.new(find(args.varargs[0].to_s)) }
+        ->(args : Crinja::Arguments) { Crinja::Value.new(find(Values.argument(args, 0, "site.page").to_s)) }
       end
     end
   end

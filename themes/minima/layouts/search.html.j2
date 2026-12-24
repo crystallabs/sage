@@ -11,6 +11,7 @@
   <div class="search">
     <input class="mb-4" autofocus autocomplete="off" id="search-input" type="search"
       placeholder="{{ search.placeholder | default(page.title) }} ↵"
+      data-base="{{ site.base_path }}"
       data-options='{{ search.fuse | default({"keys": ["title", "summary", "content"], "threshold": 0.4, "ignoreLocation": true}) | json | forceescape }}'>
     <ul id="search-result" class="list-disc"></ul>
   </div>

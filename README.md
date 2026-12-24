@@ -17,7 +17,7 @@ sage hugo-convert [-w] FILE...
 ```
 
 `-b URL` overrides `base_url` for one build; `serve` defaults it to the
-local address.
+local address, with the path of the configured one (see "Subpaths").
 
 `sage orphans` prints every file in the output directory that the current
 site would not produce, one path per line relative to the current
@@ -58,6 +58,10 @@ files keep their mtime. `--touch` gives unchanged files a fresh mtime as
 well, for the same purpose with plain shell tools:
 
     touch .stamp && sage build --touch && find public -type f ! -newer .stamp
+
+`--clean` removes the output directory before writing to it. It refuses
+when the site's own files are in there, as with `output_dir: .`, and so
+does `sage orphans`.
 
 `sage pages` lists the pages that have a source file, drafts included
 (synthesized sections and taxonomy pages have none), one
@@ -193,7 +197,8 @@ A page's url is, in order: `url` from front matter; the `permalinks`
 pattern for its top-level section (regular pages only); else its parent's
 url plus its own `slug` (default: the directory name). A `url` with a file
 extension, such as `/404.html`, names a single output file of that format
-and nothing else is produced for the page. `aliases` lists old
+and nothing else is produced for the page; a version, as in `/docs/v1.0`,
+is not an extension. `aliases` lists old
 urls, each of which becomes a small redirect page pointing here;
 `layouts/alias.html.j2` replaces the built-in one and receives `page` (the
 target) and `alias`. Resources always move with their page.
@@ -202,7 +207,8 @@ target) and `alias`. Resources always move with their page.
 front matter to that page and everything below it. The nearest value wins,
 and a page's own keys always win. Synthesized pages (implicit sections,
 taxonomy indexes and terms) take cascaded values like any other page,
-which is how they are configured at all.
+which is how they are configured at all. A draft is left out together with
+everything below it, whether its `draft: true` is its own or cascaded.
 
 ## Choosing outputs
 
@@ -280,9 +286,39 @@ list layout gets a `paginator` with `pages`, `number`, `total`, `url`,
 one with all pages and a total of 1, so templates always iterate
 `paginator.pages`. Other formats (feeds) are never paginated.
 
+## Subpaths
+
+A site need not be at the root of its host. With a path in `base_url`, as
+for a project on GitHub Pages, it works below that path:
+
+    base_url: https://me.github.io/repo/
+
+Nothing else changes. Links in content, menus and templates are written as
+if the site were at the root, and so are `url` in front matter and
+`page.url`: `/about/` is this site's page everywhere. The build adds the
+path when it writes a file, to every url that starts with a single `/`:
+
+- in html, in attributes such as `href`, `src` and `srcset`, and in styles
+- in css, in `url()` and `@import`
+- in xml, in `href` and `src`, also in html that a feed includes
+
+A url that has the path already is left alone when it names a file of the
+site. To link to something else on the same host, write the full url.
+
+Scripts, json, `data-*` attributes and `<meta>` tags are not touched. Use
+`site.base_path` there, which is `/repo/` in this example and `/` for a
+site at the root, or `absurl` where a full url is wanted:
+
+    <script>fetch("{{ site.base_path }}index.json")</script>
+    <meta property="og:image" content="{{ "/img/card.png" | absurl }}">
+
+`sage serve` uses the same path, so this site is at
+`http://127.0.0.1:1313/repo/` and a link that lacks the path fails there
+as it would once deployed.
+
 ## Template variables
 
-`site`: `title`, `base_url`, `params`, `home`, `pages`, `regular_pages`,
+`site`: `title`, `base_url`, `base_path`, `params`, `home`, `pages`, `regular_pages`,
 `sections`, `taxonomies`, `page(path)`.
 
 `page`: `title`, `date`, `url`, `permalink`, `kind`, `section`, `content`,
@@ -358,7 +394,8 @@ what the content wrote. Links and headings need no store: `page.links` and
 `sage hugo-convert FILE...` translates Hugo's `{{< name args >}}` and
 paired `{{< name >}}...{{< /name >}}` calls into the above, once, for
 existing content. With `-w` it replaces each `x.md` by the converted
-`x.md.j2`.
+`x.md.j2`. Calls may be nested, and dashes in names become underscores,
+which Jinja needs. Front matter is left as it is.
 
 ## Data files
 
@@ -369,7 +406,9 @@ directory: `data/series.yml` is `site.data.series`.
 
 The Markdown processor gives every heading an `id`, unique within the
 page: the heading's own when it ends in one, as in `## Title {#intro}`
-(Hugo's syntax), else derived from its text. `page.headings` lists them
+(Hugo's syntax), else derived from its text. In a `.md.j2` file Jinja takes
+`{#` for the start of a comment, so write `{% raw %}{#intro}{% endraw %}`
+there, as `hugo-convert` does. `page.headings` lists them
 in order with `level`, `id`, `text` and `number`, which is all a table of
 contents needs. `number` is the section number, `2.1.3` for the third
 h4 under the first h3 under the second h2, counted from the page's
@@ -380,7 +419,7 @@ gives `1.0.1`.
 
 Sibling pages sort by `weight` ascending (unweighted last), then `date`
 descending, then title. In templates, `sort(attribute=...)` puts pages that
-lack the attribute last instead of failing.
+lack the attribute last instead of failing, with `reverse=true` as well.
 
 ## Building
 

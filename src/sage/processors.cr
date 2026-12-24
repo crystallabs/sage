@@ -54,21 +54,40 @@ module Sage
       # Give headings an id (as Hugo does) so that they can be linked and
       # listed in a table of contents. The id is the heading's own `{#id}`
       # when it has one, else derived from its text. Ids are made unique
-      # within the page.
+      # within the page, and one that was asked for comes before one that
+      # was derived. Html headings keep an `id` attribute they came with.
       private def add_heading_ids(html : String) : String
-        seen = {} of String => Int32
-        html.gsub(/<h([1-6])>(.*?)<\/h\1>/m) do
-          level, inner = $1, $2
-          if m = EXPLICIT_ID.match(inner)
-            inner = m.pre_match
-            base = m[1]
-          else
-            base = Site.slugify(HTML.unescape(inner.gsub(/<[^>]*>/, "")))
+        asked = Set(String).new
+        html.scan(Page::HEADING) do |m|
+          own_id(m[2]?, m[3]).try { |id| asked << id }
+        end
+        used = Set(String).new
+        last = {} of String => Int32
+        html.gsub(Page::HEADING) do |heading|
+          level, attrs, inner = $1, $2?, $3
+          explicit = own_id(attrs, inner)
+          if explicit && attrs.try(&.matches?(Page::ID))
+            used << explicit
+            next heading
           end
+          inner = inner.sub(EXPLICIT_ID, "") if explicit
+          base = explicit || Site.slugify(HTML.unescape(inner.gsub(/<[^>]*>/, "")))
           base = "heading" if base.empty?
-          n = (seen[base] = (seen[base]? || 0) + 1)
-          id = n == 1 ? base : "#{base}-#{n}"
-          %(<h#{level} id="#{id}">#{inner}</h#{level}>)
+          id = base
+          while used.includes?(id) || (id != explicit && asked.includes?(id))
+            n = last[base] = (last[base]? || 1) + 1
+            id = "#{base}-#{n}"
+          end
+          used << id
+          %(<h#{level} id="#{id}"#{attrs}>#{inner}</h#{level}>)
+        end
+      end
+
+      private def own_id(attrs : String?, inner : String) : String?
+        if m = attrs.try(&.match(Page::ID))
+          m[1]? || m[2]?
+        else
+          inner.match(EXPLICIT_ID).try(&.[1])
         end
       end
     end
@@ -87,10 +106,15 @@ module Sage
             bindings["page"] = Crinja::Value.new(page)
           end
           ctx.vars.each { |k, v| bindings[k] = v }
-          ctx.env.from_string(source).render(bindings)
+          template(source, ctx).render(bindings)
         end
-      rescue e : Crinja::Error
+      rescue e : Crinja::Error | Crinja::TemplateNotFoundError
         raise Error.new("in #{ctx.origin}: #{e.message}", cause: e)
+      end
+
+      private def template(source : String, ctx : Chain::Context) : Crinja::Template
+        return ctx.env.from_string(source) unless ctx.reused?
+        ctx.env.cache.fetch(ctx.env, "", ctx.origin, source) { ctx.env.from_string(source) }
       end
     end
 
@@ -156,7 +180,8 @@ module Sage
 
       def call(input : Bytes, ctx : Chain::Context) : Bytes
         call_text(input, ctx) do |html|
-          text = html.gsub(/<\s*(br|\/p|\/h[1-6]|\/li|\/div|\/tr)\s*>/i, "\n")
+          text = html.gsub(/<(script|style)\b[^>]*>.*?<\/\1\s*>/im, "")
+          text = text.gsub(/<\s*br\b[^>]*>\n?|<\s*\/(p|h[1-6]|li|div|tr)\s*>/i, "\n")
           text = text.gsub(/<[^>]*>/, "")
           HTML.unescape(text).gsub(/[ \t]+\n/, "\n").gsub(/\n{3,}/, "\n\n").strip + "\n"
         end

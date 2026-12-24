@@ -7,15 +7,17 @@
   var icons = cfg.switch || ["🌚", "🌝"];
   var schemes = ["light", "dark", "sand", "rock"];
 
+  // The reader's own choice if there is one, else what the system prefers;
+  // the same rule as the inline script in the page head.
   function current() {
-    try { return localStorage.getItem("theme") || LIGHT; } catch (e) { return LIGHT; }
+    var preferred = window.matchMedia("(prefers-color-scheme: dark)").matches ? DARK : LIGHT;
+    try { return localStorage.getItem("theme") || preferred; } catch (e) { return preferred; }
   }
 
   function apply(next) {
     var html = document.documentElement;
     schemes.forEach(function (s) { html.classList.remove(s); });
     html.classList.add(next);
-    try { localStorage.setItem("theme", next); } catch (e) {}
     var toggler = document.getElementById("theme-switch");
     if (toggler) toggler.textContent = next === LIGHT ? icons[1] : icons[0];
     syncComments(next);
@@ -38,7 +40,9 @@
     var toggler = document.getElementById("theme-switch");
     if (toggler) {
       toggler.addEventListener("click", function () {
-        apply(current() === LIGHT ? DARK : LIGHT);
+        var next = document.documentElement.classList.contains(LIGHT) ? DARK : LIGHT;
+        try { localStorage.setItem("theme", next); } catch (e) {}
+        apply(next);
       });
     }
     if (cfg.selectable === false) document.documentElement.style.userSelect = "none";

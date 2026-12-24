@@ -20,7 +20,7 @@ module Sage
     end
 
     def url : String
-      @page.url + @rel_path
+      @page.dir_url + @rel_path
     end
 
     def permalink : String
@@ -70,8 +70,11 @@ module Sage
       @data[key]? || Crinja::Value.new(Crinja::Undefined.new(key))
     end
 
+    # A list is copied, since `append` adds to it in place and it may well
+    # come from somewhere else, such as `page.params`.
     def set(key : String, value : Crinja::Value)
-      @data[key] = value
+      list = value.raw.as?(Array(Crinja::Value))
+      @data[key] = list ? Crinja::Value.new(list.dup) : value
     end
 
     def append(key : String, value : Crinja::Value)
@@ -90,11 +93,11 @@ module Sage
     def crinja_call(name : String) : Crinja::Callable | Crinja::Callable::Proc?
       case name
       when "get"
-        ->(a : Crinja::Arguments) { get(a.varargs[0].to_s) }
+        ->(a : Crinja::Arguments) { get(Values.argument(a, 0, "store.get").to_s) }
       when "set"
-        ->(a : Crinja::Arguments) { set(a.varargs[0].to_s, a.varargs[1]); Crinja::Value.new("") }
+        ->(a : Crinja::Arguments) { set(Values.argument(a, 0, "store.set").to_s, Values.argument(a, 1, "store.set")); Crinja::Value.new("") }
       when "append"
-        ->(a : Crinja::Arguments) { append(a.varargs[0].to_s, a.varargs[1]); Crinja::Value.new("") }
+        ->(a : Crinja::Arguments) { append(Values.argument(a, 0, "store.append").to_s, Values.argument(a, 1, "store.append")); Crinja::Value.new("") }
       end
     end
   end
@@ -121,7 +124,7 @@ module Sage
     include Crinja::Object
 
     def external? : Bool
-      url.includes?("://")
+      url.matches?(/\A([a-z][a-z0-9+.-]*:)?\/\//i)
     end
 
     def crinja_attribute(attr : Crinja::Value) : Crinja::Value
@@ -158,9 +161,26 @@ module Sage
     getter children = [] of Page
     property parent : Page?
     getter data : FrontMatter::Data
-    # Rendered body per format, filled by the renderer.
-    getter content = {} of String => Bytes
     getter store = Store.new
+    # The regular pages before and after this one in their parent's order;
+    # nil at either end, and for lists.
+    property next : Page?
+    property prev : Page?
+
+    # Rendered body per format, filled by the renderer.
+    @content = {} of String => Bytes
+    # What has been extracted from the html content, until it changes.
+    @html : String?
+    @headings : Array(Heading)?
+    @links : Array(Link)?
+    @summary : String?
+    @plain : String?
+
+    # Derived from the graph and the front matter, once that is loaded.
+    @output_dir : String?
+    @date : Time?
+    @date_known = false
+    @params : Crinja::Value?
     # Set on taxonomy pages (/tags/) and term pages (/tags/foo/).
     property taxonomy : String?
     property term : String?
@@ -179,7 +199,7 @@ module Sage
     end
 
     def title : String
-      if t = @data["title"]?.try(&.as_s?)
+      if t = Values.text?(@data["title"]?)
         t
       elsif term = @term
         term
@@ -193,11 +213,19 @@ module Sage
     end
 
     def date : Time?
-      Values.time?(@data["date"]?)
+      return @date if @date_known
+      @date = Values.time?(@data["date"]?)
+      @date_known = @site.loaded?
+      @date
+    end
+
+    # Sorts newest first; a page without a date counts as very old.
+    def age : Time::Span
+      Time::UNIX_EPOCH - (date || Time::UNIX_EPOCH)
     end
 
     def draft? : Bool
-      @data["draft"]?.try(&.as_bool?) || false
+      Values.flag?(@data["draft"]?)
     end
 
     def weight : Int64?
@@ -205,11 +233,11 @@ module Sage
     end
 
     def layout : String?
-      @data["layout"]?.try(&.as_s?)
+      Values.text?(@data["layout"]?)
     end
 
     def slug : String
-      @data["slug"]?.try(&.as_s?) || File.basename(@dir)
+      Values.text?(@data["slug"]?) || File.basename(@dir)
     end
 
     # Items per page for list pages; 0 disables pagination.
@@ -227,18 +255,32 @@ module Sage
     # section (regular pages only); else the parent's output directory plus
     # this page's slug, so a section's slug applies to everything below it.
     def output_dir : String
+      return find_output_dir unless @site.loaded?
+      @output_dir ||= find_output_dir
+    end
+
+    private def find_output_dir : String
       return "" if home?
-      if u = @data["url"]?.try(&.as_s?)
-        u = u.strip('/')
+      if u = url_path
         return u unless file_url?
         d = File.dirname(u)
         return d == "." ? "" : d
       end
       if @kind.page? && (pattern = @site.config.permalinks[section]?)
-        return expand_permalink(pattern).strip('/')
+        return Page.tidy(expand_permalink(pattern))
       end
-      base = parent.try(&.output_dir) || ""
-      base.empty? ? slug : "#{base}/#{slug}"
+      Page.tidy("#{parent.try(&.output_dir)}/#{slug}")
+    end
+
+    # `url` from front matter as a path relative to the output root.
+    private def url_path : String?
+      @data["url"]?.try(&.as_s?).try { |u| Page.tidy(u) }
+    end
+
+    # Drops empty and `.` components, so that a path is spelled the way a
+    # listing of the output directory spells it.
+    def self.tidy(path : String) : String
+      path.split('/').reject! { |c| c.empty? || c == "." }.join('/')
     end
 
     PERMALINK_TOKEN = /:(year|month|day|slug|section|title|filename)/
@@ -285,13 +327,20 @@ module Sage
 
     # `url: /404.html` names a file instead of a directory: the page's
     # output of that format goes exactly there, and no other formats are
-    # produced for it.
+    # produced for it. A version, as in `/docs/v1.0`, is not an extension.
     def file_url? : Bool
-      !!(@data["url"]?.try(&.as_s?).try { |u| u =~ /\.[A-Za-z0-9]+$/ })
+      !!@data["url"]?.try(&.as_s?).try(&.matches?(FILE_EXTENSION))
     end
 
+    FILE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]*\z/
+
     def url : String
-      return "/" + @data["url"].as_s.lstrip('/') if file_url?
+      file_url? ? "/#{url_path}" : dir_url
+    end
+
+    # Url of the output directory. Resources and the further pages of a
+    # paginated list live there; it differs from `url` for a file url.
+    def dir_url : String
       out = output_dir
       out.empty? ? "/" : "/#{out}/"
     end
@@ -322,18 +371,6 @@ module Sage
       (parent.try(&.children) || [] of Page).select(&.kind.page?)
     end
 
-    def next : Page?
-      s = siblings
-      i = s.index(self)
-      i && i > 0 ? s[i - 1] : nil
-    end
-
-    def prev : Page?
-      s = siblings
-      i = s.index(self)
-      i && i < s.size - 1 ? s[i + 1] : nil
-    end
-
     # Values of a taxonomy given in front matter, e.g. tags.
     def term_values(taxonomy : String) : Array(String)
       case v = @data[taxonomy]?.try(&.raw)
@@ -349,19 +386,50 @@ module Sage
       @site.term_pages(taxonomy, term_values(taxonomy))
     end
 
-    def content_string(format : String) : String
-      String.new(@content[format]? || Bytes.empty)
+    def content?(format : String) : Bytes?
+      @content[format]?
     end
 
-    HEADING = /<h([1-6])(?:\s[^>]*?id="([^"]*)")?[^>]*>(.*?)<\/h\1>/m
-    LINK    = /<a\s[^>]*?href="([^"]*)"[^>]*>(.*?)<\/a>/m
-    PARA    = /<p[^>]*>(.*?)<\/p>/m
+    def set_content(format : String, body : Bytes)
+      @content[format] = body
+      forget_extracts
+    end
+
+    def clear_content
+      @content.clear
+      forget_extracts
+    end
+
+    private def forget_extracts
+      @html = @headings = @links = @summary = @plain = nil
+    end
+
+    def html : String
+      @html ||= begin
+        text = String.new(@content["html"]? || Bytes.empty)
+        raise Error.new("#{@dir}: html content is not valid UTF-8") unless text.valid_encoding?
+        text
+      end
+    end
+
+    # The attributes are matched separately, so that `data-id` is not taken
+    # for `id`.
+    HEADING = /<h([1-6])(\s[^>]*)?>(.*?)<\/h\1>/m
+    ID      = /\sid=(?:"([^"]*)"|'([^']*)')/
+    LINK    = /<a(\s[^>]*)>(.*?)<\/a>/m
+    HREF    = /\shref=(?:"([^"]*)"|'([^']*)')/
+    PARA    = /<p(?:\s[^>]*)?>(.*?)<\/p>/m
 
     # Headings of the html content, in document order, for building a TOC.
     def headings : Array(Heading)
-      found = content_string("html").scan(HEADING).map do |m|
+      @headings ||= find_headings
+    end
+
+    private def find_headings : Array(Heading)
+      found = html.scan(HEADING).map do |m|
         text = strip_tags(m[3])
-        {m[1].to_i, m[2]? || Site.slugify(text), text}
+        id = m[2]?.try(&.match(ID)).try { |a| a[1]? || a[2]? }
+        {m[1].to_i, id || Site.slugify(text), text}
       end
       top = found.min_of?(&.[0]) || 1
       counters = Array(Int32).new(6, 0)
@@ -374,9 +442,14 @@ module Sage
 
     # Links in the html content, unique by url, in order of first appearance.
     def links : Array(Link)
+      @links ||= find_links
+    end
+
+    private def find_links : Array(Link)
       seen = Set(String).new
-      content_string("html").scan(LINK).compact_map do |m|
-        url = HTML.unescape(m[1])
+      html.scan(LINK).compact_map do |m|
+        href = m[1].match(HREF) || next
+        url = HTML.unescape(href[1]? || href[2])
         next if seen.includes?(url)
         seen << url
         Link.new(url, strip_tags(m[2]))
@@ -385,16 +458,19 @@ module Sage
 
     # Front matter `summary`, else `description`, else the first paragraph.
     def summary : String
-      @data["summary"]?.try(&.as_s?) ||
-        @data["description"]?.try(&.as_s?) ||
-        content_string("html").match(PARA).try { |m| strip_tags(m[1]) } ||
-        ""
+      @summary ||= @data["summary"]?.try(&.as_s?) ||
+                   @data["description"]?.try(&.as_s?) ||
+                   html.match(PARA).try { |m| strip_tags(m[1]) } ||
+                   ""
     end
 
     # Text content of the html, for search indexes and the like.
     def plain : String
-      html = content_string("html").gsub(/<(script|style)[^>]*>.*?<\/\1>/m, "")
-      strip_tags(html.gsub(/<\/(p|h[1-6]|li|div|tr|pre)>/i, "\n")).gsub(/[ \t]+\n/, "\n").gsub(/\n{3,}/, "\n\n")
+      @plain ||= begin
+        text = html.gsub(/<(script|style)[^>]*>.*?<\/\1>/m, "")
+        text = text.gsub(/<br\b[^>]*>\n?|<\/(p|h[1-6]|li|div|tr|pre)>/i, "\n")
+        strip_tags(text).gsub(/[ \t]+\n/, "\n").gsub(/\n{3,}/, "\n\n")
+      end
     end
 
     private def strip_tags(html : String) : String
@@ -407,12 +483,7 @@ module Sage
 
     # Weight ascending (unweighted last), then date descending, then title.
     def sort_children!
-      @children.sort! do |a, b|
-        cmp = (a.weight || Int64::MAX) <=> (b.weight || Int64::MAX)
-        cmp = (b.date || Time::UNIX_EPOCH) <=> (a.date || Time::UNIX_EPOCH) if cmp == 0
-        cmp = a.title <=> b.title if cmp == 0
-        cmp
-      end
+      @children.sort_by! { |p| {p.weight || Int64::MAX, p.age, p.title} }
     end
 
     def to_s(io)
@@ -432,11 +503,11 @@ module Sage
               when "slug"          then slug
               when "draft"         then draft?
               when "weight"        then weight
-              when "content"       then Crinja::SafeString.new(content_string("html"))
+              when "content"       then Crinja::SafeString.new(html)
               when "summary"       then summary
               when "plain"         then plain
               when "layout"        then layout
-              when "params"        then Values.dict(@data)
+              when "params"        then @params ||= Values.dict(@data)
               when "parent"        then parent
               when "children"      then @children
               when "pages"         then pages
@@ -466,9 +537,9 @@ module Sage
     def crinja_call(name : String) : Crinja::Callable | Crinja::Callable::Proc?
       case name
       when "terms_for"
-        ->(args : Crinja::Arguments) { Crinja::Value.new(terms_for(args.varargs[0].to_s)) }
+        ->(args : Crinja::Arguments) { Crinja::Value.new(terms_for(Values.argument(args, 0, "page.terms_for").to_s)) }
       when "resource"
-        ->(args : Crinja::Arguments) { Crinja::Value.new(resource(args.varargs[0].to_s)) }
+        ->(args : Crinja::Arguments) { Crinja::Value.new(resource(Values.argument(args, 0, "page.resource").to_s)) }
       end
     end
   end
@@ -487,7 +558,7 @@ module Sage
     end
 
     def url(n : Int32 = @number) : String
-      n == 1 ? @page.url : "#{@page.url}page/#{n}/"
+      n == 1 ? @page.url : "#{@page.dir_url}page/#{n}/"
     end
 
     def output_path : String

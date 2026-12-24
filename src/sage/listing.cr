@@ -25,7 +25,12 @@ module Sage
 
       def matches?(page : Page) : Bool
         raw = page.data[key]?.try(&.raw)
-        (value.empty? ? unset?(raw) : holds?(raw)) != negate
+        (value.empty? ? unset?(raw) : holds?(raw) || dated?(page)) != negate
+      end
+
+      # A quoted date is a string to YAML, but a date to the site.
+      private def dated?(page : Page) : Bool
+        key == "date" && holds?(page.date)
       end
 
       private def unset?(raw) : Bool

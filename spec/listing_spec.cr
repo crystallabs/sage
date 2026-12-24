@@ -69,6 +69,12 @@ describe Sage::Listing do
     titles("date=2025").should be_empty
   end
 
+  it "matches quoted dates like unquoted ones" do
+    root = make_site("quoted-date", {"content/a.md" => "---\ndate: '2024-01-05'\n---\n"})
+    {"date=2024", "date=2024-01-05", "date=2024-01-05T00:00", "date!=2025"}.each { |f| Sage::Listing.pages(root, ["title=A", f].last(1)).map(&.dir).should contain "a" }
+    Sage::Listing.pages(root, ["date!=2024"]).map(&.dir).should eq [""]
+  end
+
   it "tests whether a key is set" do
     titles("weight").should eq ["About"]
     titles("tags").should eq ["Hello", "Later", "Child", "Section", "Silent"]

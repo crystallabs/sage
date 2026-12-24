@@ -8,7 +8,7 @@
   {% elif page.taxonomy %}
     <h1 class="text-3xl text-left font-bold mb-3">{{ page.title }}</h1>
     {% set descriptions = site.data[page.taxonomy] | default({}) %}
-    {% for term in page.pages %}
+    {% for term in paginator.pages %}
     <h3 class="mt-6 mb-0 text-2xl font-semibold">{{ descriptions[term.term] | default(term.term) | title }}</h3>
     {% for item in term.pages | reverse %}{% set brief = true %}{% include "partials/item.html.j2" %}{% endfor %}
     {% endfor %}

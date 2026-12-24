@@ -19,6 +19,9 @@ module Sage
     # {subdir, base, format} => absolute path of the layout file
     @layouts = {} of {String, String, String} => String
     @layout_formats = Set(String).new
+    @layout_sources = {} of String => Bytes
+    # Output directories known to exist.
+    @made = Set(String).new
     @registry : Chain::Registry
     getter changed = 0
     getter unchanged = 0
@@ -46,6 +49,9 @@ module Sage
       plan_static(jobs)
       seen = {} of String => String
       jobs.each do |j|
+        if j.rel.includes?("..") && j.rel.split('/').includes?("..")
+          raise Error.new("#{j.origin}: output path #{j.rel} must not contain `..`")
+        end
         if prev = seen[j.rel]?
           raise Error.new("output collision at #{j.rel}: #{prev} and #{j.origin}")
         end
@@ -54,14 +60,23 @@ module Sage
       jobs
     end
 
-    def build
+    # With *clean* the output directory is removed first, though not before
+    # the plan has turned out to be free of collisions.
+    def build(clean : Bool = false) : Int32
       @changed = @unchanged = 0
       jobs = plan
-      Dir.mkdir_p(@output_dir)
+      FileUtils.rm_rf(@output_dir) if clean && Dir.exists?(@output_dir)
+      @made.clear
+      make_dir(@output_dir)
       # Process every page body before rendering any layout, so that a
       # layout can use the content of other pages (a feed for a section).
       @site.pages.each { |p| process_variants(p) }
-      jobs.each { |j| write(j.rel, j.produce.call) }
+      base = @site.config.base_path
+      subpath = Subpath.new(base, jobs.map(&.rel).to_set) unless base == "/"
+      jobs.each do |j|
+        content = j.produce.call
+        write(j.rel, subpath ? subpath.call(j.rel, content) : content)
+      end
       jobs.size
     end
 
@@ -156,18 +171,14 @@ module Sage
     # a {dir, name, format} wins.
     private def index_layouts
       @site.config.layout_dirs.each do |dir|
-        next unless Dir.exists?(dir)
-        Dir.glob(File.join(dir, "**", "*")).each do |path|
-          next unless File.file?(path)
-          name = File.basename(path)
-          next if name.starts_with?('.')
-          resolved = @registry.resolve(name)
+        Files.list(dir).each do |rel|
+          resolved = @registry.resolve(File.basename(rel))
           format = resolved.format || next
-          rel_dir = File.dirname(path[(dir.size + 1)..])
+          rel_dir = File.dirname(rel)
           rel_dir = "" if rel_dir == "."
           key = {rel_dir, resolved.base, format}
           next if @layouts.has_key?(key)
-          @layouts[key] = path
+          @layouts[key] = File.join(dir, rel)
           @layout_formats << format
         end
       end
@@ -196,10 +207,10 @@ module Sage
     # ---- pages -----------------------------------------------------------
 
     private def process_variants(page : Page)
-      page.content.clear
+      page.clear_content
       page.variants.each do |v|
         ctx = Chain::Context.new(@site, @env, page, origin: v.source_path)
-        page.content[v.format] = @registry.process(v.body, v.resolved, ctx)
+        page.set_content(v.format, @registry.process(v.body, v.resolved, ctx))
       end
     end
 
@@ -217,6 +228,7 @@ module Sage
       end
       origin = page.variants.first?.try(&.source_path) || "#{page.kind} #{page.url}"
       has_variant = page.variants.map(&.format).to_set
+      check_file_url(page, origin, formats, has_variant) if page.file_url?
 
       formats.each do |format|
         rel = page.output_path(format)
@@ -239,6 +251,15 @@ module Sage
       end
     end
 
+    # A file url leaves one format at most. Nothing would come out if that
+    # has no source, and the page would be missing without a word.
+    private def check_file_url(page : Page, origin : String, formats : Set(String), has_variant : Set(String))
+      formats.each do |f|
+        next if has_variant.includes?(f) || find_layout(page, f)
+        raise Error.new("#{origin}: url #{page.url} names a file of format #{f}, which neither the page nor a layout provides")
+      end
+    end
+
     # Jobs are created through these helpers so that each proc closes over
     # its own parameters rather than over loop variables.
     private def body_job(rel : String, origin : String, page : Page, format : String) : Job
@@ -250,17 +271,20 @@ module Sage
     end
 
     private def body(page : Page, format : String) : Bytes
-      page.content[format]? || page.content["html"]? || Bytes.empty
+      page.content?(format) || page.content?("html") || Bytes.empty
     end
 
     private def render_layout(path : String, page : Page, body : Bytes, paginator : Paginator) : Bytes
-      resolved = @registry.resolve(File.basename(path))
-      vars = {
+      process_layout(path, page, {
         "content"   => Crinja::Value.new(Crinja::SafeString.new(String.new(body))),
         "paginator" => Crinja::Value.new(paginator),
-      }
-      ctx = Chain::Context.new(@site, @env, page, vars, origin: path)
-      @registry.process(read(path), resolved, ctx)
+      })
+    end
+
+    private def process_layout(path : String, page : Page, vars : Hash(String, Crinja::Value)) : Bytes
+      source = @layout_sources[path] ||= read(path)
+      ctx = Chain::Context.new(@site, @env, page, vars, origin: path, reused: true)
+      @registry.process(source, @registry.resolve(File.basename(path)), ctx)
     end
 
     # ---- aliases ---------------------------------------------------------
@@ -273,8 +297,8 @@ module Sage
     end
 
     private def alias_job(page : Page, a : String) : Job
-      rel = a.strip('/')
-      rel = File.join(rel, "index.html") if a.ends_with?('/') || File.extname(rel).empty?
+      rel = Page.tidy(a)
+      rel = File.join(rel, "index.html") unless a.matches?(Page::FILE_EXTENSION)
       Job.new(rel, "alias #{a} of #{page.dir}", -> { render_alias(page, a) })
     end
 
@@ -282,8 +306,7 @@ module Sage
       if layout = @layouts[{"", "alias", "html"}]?
         pg = Paginator.new(page, page.pages, 1, 1)
         vars = {"alias" => Crinja::Value.new(a), "content" => Crinja::Value.new(""), "paginator" => Crinja::Value.new(pg)}
-        ctx = Chain::Context.new(@site, @env, page, vars, origin: layout)
-        @registry.process(read(layout), @registry.resolve(File.basename(layout)), ctx)
+        process_layout(layout, page, vars)
       else
         alias_html(page).to_slice
       end
@@ -328,14 +351,11 @@ module Sage
     private def plan_static(jobs : Array(Job))
       files = {} of String => Job
       @site.config.static_dirs.each do |dir|
-        next unless Dir.exists?(dir)
-        Dir.glob(File.join(dir, "**", "*"), match: File::MatchOptions::DotFiles).sort.each do |path|
-          next unless File.file?(path)
-          rel = path[(dir.size + 1)..]
+        Files.list(dir, hidden: true).each do |rel|
           next if rel.split('/').any?(&.starts_with?('_'))
           resolved = @registry.resolve(File.basename(rel))
           target = File.join(File.dirname(rel), resolved.output_name).lchop("./")
-          files[target] = static_job(target, path, resolved) unless files.has_key?(target)
+          files[target] = static_job(target, File.join(dir, rel), resolved) unless files.has_key?(target)
         end
       end
       files.each_value { |j| jobs << j }
@@ -360,14 +380,19 @@ module Sage
 
     private def write(rel : String, content : Bytes)
       path = File.join(@output_dir, rel)
-      if File.file?(path) && File.size(path) == content.size && read(path) == content
+      info = File.info?(path)
+      if info && info.file? && info.size == content.size && read(path) == content
         File.touch(path) if @touch
         @unchanged += 1
         return
       end
-      Dir.mkdir_p(File.dirname(path))
+      make_dir(File.dirname(path))
       File.write(path, content)
       @changed += 1
+    end
+
+    private def make_dir(dir : String)
+      Dir.mkdir_p(dir) if @made.add?(dir)
     end
   end
 end

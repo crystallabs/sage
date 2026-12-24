@@ -45,6 +45,30 @@ module Sage
       Crinja::Value.new(dict)
     end
 
+    # A name given in YAML. An unquoted number, as in `title: 1984`, is
+    # meant as text too. Nil for anything else.
+    def self.text?(any : YAML::Any?) : String?
+      case raw = any.try(&.raw)
+      when String         then raw
+      when Int64, Float64 then raw.to_s
+      end
+    end
+
+    # A yes-or-no key. Quoted, as in `draft: "true"`, it is a string to YAML
+    # but surely means the same.
+    def self.flag?(any : YAML::Any?) : Bool
+      case raw = any.try(&.raw)
+      when Bool   then raw
+      when String then YAML::Schema::Core.parse_scalar(raw) == true
+      else             false
+      end
+    end
+
+    # Argument *index* of a method called from a template.
+    def self.argument(args : Crinja::Arguments, index : Int32, method : String) : Crinja::Value
+      args.varargs[index]? || raise Crinja::RuntimeError.new("#{method}: argument #{index + 1} is missing")
+    end
+
     # Front matter dates may be YAML timestamps (already Time) or strings.
     def self.time?(any : YAML::Any?) : Time?
       return unless any
@@ -54,8 +78,17 @@ module Sage
       end
     end
 
+    DATE = /\A(\d{4})-(\d\d)-(\d\d)\z/
+
     def self.parse_time(s : String) : Time?
+      # The common form first: the parsers below fail by raising, which is
+      # slow enough to dominate the build of a large site.
+      if m = DATE.match(s)
+        return Time.utc(m[1].to_i, m[2].to_i, m[3].to_i)
+      end
       Time.parse_rfc3339(s)
+    rescue ArgumentError # 2026-02-31
+      nil
     rescue Time::Format::Error
       begin
         Time.parse(s, "%F", Time::Location::UTC)

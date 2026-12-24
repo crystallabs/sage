@@ -25,6 +25,30 @@ describe Sage::Config do
     html.should contain %(<h3 id="intro-2">Again</h3>)
   end
 
+  it "keeps heading ids unique when a heading's own text ends in a number" do
+    site = load_fixture("classify")
+    ctx = Sage::Chain::Context.new(site, Sage::TemplateEnv.build(site))
+    ids = ->(md : Sage::Processors::Markdown, text : String) { String.new(md.call(text.to_slice, ctx)).scan(/ id="([^"]*)"/).map(&.[1]) }
+    ids.call(Sage::Processors::Markdown.new, "# Foo\n\n# Foo\n\n# Foo-2\n\n# Foo\n").should eq ["foo", "foo-2", "foo-2-2", "foo-3"]
+    # An id that was asked for wins over a derived one, and html headings take part.
+    ids.call(Sage::Processors::Markdown.new, "# Foo\n\n# Bar {#foo}\n\n<h2 id=\"baz\">x</h2>\n\n# Baz\n\n<h2 class=\"c\">Raw</h2>\n").should eq ["foo-2", "foo", "baz", "baz-2", "raw"]
+
+    data = Sage::FrontMatter::Data.new
+    data["markdown"] = YAML.parse("source_pos: true")
+    ids.call(Sage::Processors::Markdown.new(Sage::Config.new("/x", data).markdown), "# Foo\n").should eq ["foo"]
+  end
+
+  it "reads front matter after a byte order mark, with either line ending, and up to the end of the file" do
+    {"---\ntitle: A\n---\nbody\n", "\uFEFF---\ntitle: A\n---\nbody\n", "---\r\ntitle: A\r\n---\r\nbody\n"}.each do |source|
+      data, body = Sage::FrontMatter.split(source)
+      data["title"].as_s.should eq "A"
+      body.should eq "body\n"
+    end
+    Sage::FrontMatter.split("---\ntitle: A\n---").should eq({ {"title" => YAML::Any.new("A")}, "" })
+    ["", "-", "--- x\ny", "text\n---\n"].each { |source| Sage::FrontMatter.split(source).should eq({Sage::FrontMatter::Data.new, source}) }
+    ["---", "---\n", "---\ntitle: A\n"].each { |source| expect_raises(Sage::Error, /unterminated/) { Sage::FrontMatter.split(source) } }
+  end
+
   it "keeps inline markup between an ampersand and a later semicolon" do
     md = Sage::Processors::Markdown.new
     site = load_fixture("classify")
@@ -98,6 +122,13 @@ describe Sage::Config do
     Sage::Config.new("/x", data).sass_style.should eq "compressed"
     Sage::Processors::Sass.style("compressed").should eq Sass::OutputStyle::COMPRESSED
     expect_raises(Sage::Error, /unknown sass style/) { Sage::Processors::Sass.style("tiny") }
+  end
+
+  it "rejects a file that is not a mapping, but not an empty one" do
+    root = make_site("no-mapping", {"config.yml" => "just text\n"})
+    expect_raises(Sage::Error, /must be a mapping/) { Sage::Config.load(root) }
+    File.write(File.join(root, "config.yml"), "# nothing\n")
+    Sage::Config.load(root).title.should eq ""
   end
 
   it "rejects unknown markdown options" do

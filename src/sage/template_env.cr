@@ -4,7 +4,8 @@ require "markd"
 module Sage
   # Builds the Crinja environment shared by every template render in a build.
   #
-  # Extra filters:   date(format), markdown, absurl, slugify, json
+  # Extra filters:   date(format), markdown, absurl, slugify, json, and a
+  #                  sort that puts missing values last in either direction
   # Extra functions: ref(path) -> url of the page at that content path,
   #                  highlight_css(theme="") -> stylesheet for the configured
   #                    highlighting themes, or for the named theme alone,
@@ -14,18 +15,33 @@ module Sage
   # imported once into the environment's root context, so every template
   # and content file can call them without importing.
   module TemplateEnv
+    # The files don't change during a build, so a template that many pages
+    # extend or include is looked up, read and parsed only once.
+    class Loader < Crinja::Loader::FileSystemLoader
+      @templates = {} of String => Crinja::Template
+
+      def load(env, name)
+        @templates[name] ||= super
+      end
+    end
+
     def self.build(site : Site) : Crinja
       crinja = Crinja.new
       layout_dirs = site.config.layout_dirs.select { |d| Dir.exists?(d) }
-      crinja.loader = Crinja::Loader::FileSystemLoader.new(layout_dirs) unless layout_dirs.empty?
-      import_shortcodes(crinja, layout_dirs)
+      crinja.loader = Loader.new(layout_dirs) unless layout_dirs.empty?
 
       crinja.filters["date"] = Crinja.filter({format: "%Y-%m-%d"}) do
-        if t = target.raw.as?(Time)
+        raw = target.raw
+        t = raw.is_a?(String) ? Values.parse_time(raw) : raw.as?(Time)
+        if t
           t.to_s(arguments["format"].to_s)
         else
           ""
         end
+      end
+
+      crinja.filters["sort"] = Crinja.filter({reverse: false, case_sensitive: false, attribute: nil}) do
+        sort(target.to_a, arguments["attribute"].raw.as?(String), arguments["reverse"].truthy?, arguments["case_sensitive"].truthy?)
       end
 
       crinja.filters["markdown"] = Crinja.filter do
@@ -33,7 +49,8 @@ module Sage
       end
 
       crinja.filters["absurl"] = Crinja.filter do
-        site.absolute_url(target.to_s)
+        url = target.to_s
+        url =~ /\A([A-Za-z][A-Za-z0-9+.-]*:|\/\/)/ ? url : site.absolute_url(url)
       end
 
       crinja.filters["slugify"] = Crinja.filter do
@@ -73,7 +90,22 @@ module Sage
         Crinja::SafeString.new(css)
       end
 
+      # Last, so that the files can use everything defined above.
+      import_shortcodes(crinja, layout_dirs)
       crinja
+    end
+
+    # Like Crinja's own `sort`, except that values without the attribute come
+    # last in reverse order too, and that it is looked up only once for each.
+    private def self.sort(values : Array(Crinja::Value), attribute : String?, reverse : Bool, exact : Bool) : Array(Crinja::Value)
+      keyed = values.map { |v| {attribute ? v[attribute] : v, v} }
+      missing, present = keyed.partition { |k| k[0].raw.nil? || k[0].undefined? }
+      present.sort! do |x, y|
+        a, b = x[0], y[0]
+        !exact && a.string? && b.string? ? a.as_s.compare(b.as_s, true) : a <=> b
+      end
+      present.reverse! if reverse
+      (present + missing).map(&.[1])
     end
 
     # Macros from every shortcodes.j2 go into the root context. Theme files
@@ -85,7 +117,7 @@ module Sage
         begin
           # Rendering in the root context defines the macros there.
           crinja.from_string(File.read(path)).render(IO::Memory.new, crinja)
-        rescue e : Crinja::Error
+        rescue e : Crinja::Error | Crinja::TemplateNotFoundError
           raise Error.new("in #{path}: #{e.message}", cause: e)
         end
       end

@@ -73,6 +73,9 @@ describe Sage::Chain::Registry do
     txt = registry.process("# {{ site.title }}\n\nHi &amp; bye", registry.resolve("x.txt.md.j2"), ctx)
     String.new(txt).should eq "Classify\n\nHi & bye\n"
 
+    html = "a<br/>b<br />\nc<br>d<style>p{}</style><script>var x</script>"
+    String.new(registry.process(html, registry.resolve("x.txt.html"), ctx)).should eq "a\nb\nc\nd\n"
+
     pdf = registry.process("<b>x</b>", registry.resolve("x.pdf.html"), ctx)
     String.new(pdf).should start_with "%PDF-fake"
   end

@@ -67,13 +67,15 @@ module Sage
         p.on("--extra", "diff: only files under DIR that the site would not produce") { side = :extra }
         p.on("--ignore GLOB", "diff: leave out matching files (repeatable)") { |g| ignore << g }
         p.on("--strict", "diff: do not pair files that differ only in url spelling") { strict = true }
-        p.on("-p PORT", "--port PORT", "Port for serve (default 1313)") { |v| port = v.to_i }
+        p.on("-p PORT", "--port PORT", "Port for serve (default 1313)") { |v| port = port_number(v) }
         p.on("-w", "--write", "hugo-convert: write FILE.j2 instead of printing") { write = true }
         p.on("-h", "--help", "Show help") { puts p; exit }
         p.unknown_args { |args| command = args.first?; files = args.size > 1 ? args[1..] : [] of String }
         p.invalid_option { |o| abort "unknown option #{o}\n#{p}" }
+        p.missing_option { |o| abort "option #{o} needs a value" }
       end
       parser.parse(argv)
+      check_arguments(command, files)
 
       case command
       when "init"
@@ -88,8 +90,23 @@ module Sage
       when "version" then puts "sage #{VERSION}"
       else                abort parser.to_s
       end
-    rescue e : Error
+    rescue e : Error | File::Error | Socket::Error
       abort "error: #{e.message}"
+    end
+
+    # An argument that a command has no use for is a mistake: `sage build DIR`
+    # would build the current directory, not DIR.
+    private def self.check_arguments(command : String?, args : Array(String))
+      allowed = case command
+                when "build", "orphans", "serve", "version" then 0
+                when "init", "diff"                         then 1
+                else                                             return
+                end
+      abort "#{command}: unexpected argument #{args[allowed].inspect}" if args.size > allowed
+    end
+
+    private def self.port_number(arg : String) : Int32
+      arg.to_u16?.try(&.to_i) || abort "bad port #{arg.inspect}"
     end
 
     # `run`, but exiting quietly when `sage pages | head` closes stdout early.

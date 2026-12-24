@@ -188,6 +188,120 @@ describe Sage::Builder do
     end
   end
 
+  describe "output directory" do
+    it "refuses to clean a directory that holds the site's sources" do
+      {".", "content", "..", "static"}.each do |dir|
+        root = make_site("clean", {"config.yml" => "output_dir: #{dir}\n", "static/a.css" => "a{}"})
+        expect_raises(Sage::Error, /--clean would delete/) { Sage::Builder.build(root, clean: true, log: IO::Memory.new) }
+        File.exists?(File.join(root, "content/index.md")).should be_true
+        File.exists?(File.join(root, "static/a.css")).should be_true
+      end
+    end
+
+    it "refuses to list orphans in a directory that holds the site's sources" do
+      root = make_site("orphans-root", {"config.yml" => "output_dir: .\n"})
+      expect_raises(Sage::Error, /listed as orphans/) { Sage::Builder.orphans(root) }
+      expect_raises(Sage::Error, /listed as orphans/) { Sage::Builder.diff(root) }
+      Sage::Builder.diff(root, File.join(root, "content")).extra.should eq ["index.md"]
+    end
+
+    it "does not take a page for an orphan because of how its url is spelled" do
+      root = make_site("spelling", {
+        "config.yml" => "permalinks: {p: '/:title/:slug/'}\n",
+        "content/a.md" => "---\nurl: //a//./b/\naliases: [//old//x/]\n---\na", "content/c.md" => "---\nslug: /c/d/\n---\nc",
+        "content/p/q.md" => "---\ntitle: '?!'\n---\n", "content/f.md" => "---\nurl: x//f.html\n---\nf",
+      })
+      site = Sage::Builder.build(root, log: IO::Memory.new)
+      Sage::Builder.orphans(root).should be_empty
+      site.pages.map(&.url).sort!.should eq ["/", "/a/b/", "/c/d/", "/p/", "/q/", "/x/f.html"]
+    end
+
+    it "never writes outside itself" do
+      {"url: /../x/", "aliases: [../x]", "slug: .."}.each do |line|
+        expect_raises(Sage::Error, /must not contain/) { build_site("escape", {"content/a.md" => "---\n#{line}\n---\n"}) }
+      end
+      output = build_site("dots", {"content/a.md" => "---\ntags: ['..', '.']\n---\n", "layouts/list.html.j2" => "{{ page.url }}"})
+      File.read(File.join(output, "index.html")).should eq "/"
+      File.read(File.join(output, "tags/2e2e/index.html")).should eq "/tags/2e2e/"
+    end
+
+    it "rewrites a file that differs only near its end" do
+      root = make_site("same", {"static/big.txt" => "x" * 200_000 + "a", "static/empty.txt" => ""})
+      output = Sage::Builder.build(root, log: IO::Memory.new).config.output_dir
+      log = IO::Memory.new
+      File.write(File.join(root, "static/big.txt"), "x" * 200_000 + "b")
+      Sage::Builder.build(root, log: log)
+      log.to_s.should contain "1 written, 2 unchanged"
+      File.read(File.join(output, "big.txt"))[-2..].should eq "xb"
+    end
+
+    it "cleans only once the plan is known to be sound" do
+      root = make_site("clean-plan", {"content/a.md" => "a"})
+      output = Sage::Builder.build(root, log: IO::Memory.new).config.output_dir
+      File.write(File.join(root, "content/b.md"), "---\naliases: [/a/]\n---\nb")
+      expect_raises(Sage::Error, /output collision/) { Sage::Builder.build(root, clean: true, log: IO::Memory.new) }
+      File.exists?(File.join(output, "a/index.html")).should be_true
+    end
+
+    it "builds a site whose path contains glob characters" do
+      output = build_site("glob[1]{a}", {
+        "layouts/page.html.j2" => "P {{ site.data.d.k }} {{ content }}", "content/a.md" => "a",
+        "data/d.yml" => "k: v", "static/css/a.css" => "a{}", "static/.well-known/x" => "x", "static/_private/y" => "y",
+      })
+      File.read(File.join(output, "a/index.html")).should eq "P v <p>a</p>\n"
+      File.exists?(File.join(output, "css/a.css")).should be_true
+      File.exists?(File.join(output, ".well-known/x")).should be_true
+      File.exists?(File.join(output, "_private/y")).should be_false
+    end
+  end
+
+  describe "templates" do
+    it "reports a missing include and a missing argument as build errors" do
+      expect_raises(Sage::Error, /list\.html\.j2.*nope/m) { build_site("include", {"layouts/list.html.j2" => %({% include "nope" %})}) }
+      expect_raises(Sage::Error, /site\.page: argument 1 is missing/) { build_site("args", {"layouts/list.html.j2" => "{{ site.page() }}"}) }
+    end
+
+    it "keeps lists in the store apart from the ones they were set from" do
+      output = build_site("store", {
+        "content/l.md.j2"      => %(---\nitems: [a]\n---\n{{ page.store.set("l", page.params.items) }}{{ page.store.append("l", "b") }}),
+        "layouts/page.html.j2" => %({{ page.store.get("l") | join(",") }} {{ page.params.items | join(",") }}),
+      })
+      File.read(File.join(output, "l/index.html")).should eq "a,b a"
+    end
+
+    it "formats quoted dates, and sorts missing values last in either direction" do
+      page = ->(front : String) { "---\n#{front}\n---\n" }
+      output = build_site("sort", {
+        "content/a.md" => page.call("date: '2024-01-02'\nk: b"), "content/b.md" => page.call("date: 2024-03-04\nk: A"),
+        "content/c.md" => page.call("title: C"), "content/d.md" => page.call("k: c"),
+        "layouts/list.html.j2" => %({% for r in [false, true] %}{% for p in page.pages | sort(attribute="k", reverse=r) %}{{ p.title }}{% endfor %} {% endfor %}) +
+                                  %({% for p in page.pages | sort(attribute="date", reverse=true) %}{{ p.title }}{{ p.params.date | date("%m") }}{% endfor %} {{ [3, 1, 2] | sort | join("") }}{{ "x" | date }}),
+      })
+      File.read(File.join(output, "index.html")).should eq "BADC DABC B03A01CD 123"
+    end
+
+    it "names the file when text is not UTF-8" do
+      root = make_site("utf8", {"content/a.md" => ""})
+      File.write(File.join(root, "content/a.md"), "caf\xE9 *x*".to_slice)
+      expect_raises(Sage::Error, /a\.md: not valid UTF-8/) { Sage::Builder.build(root, log: IO::Memory.new) }
+    end
+
+    it "leaves urls that are already absolute alone in absurl" do
+      output = build_site("absurl", {
+        "config.yml"           => "base_url: https://e.test\n",
+        "layouts/list.html.j2" => %({% for u in ["/x", "https://o.test/y", "//cdn.test/z", "mailto:a@b.test"] %}{{ u | absurl }} {% endfor %}),
+      })
+      File.read(File.join(output, "index.html")).should eq "https://e.test/x https://o.test/y //cdn.test/z mailto:a@b.test "
+    end
+
+    it "lets shortcode files use the extra filters while they load" do
+      output = build_site("shortcodes", {
+        "layouts/shortcodes.j2" => %({% set s = "A b" | slugify %}{% macro m() %}m{% endmacro %}), "layouts/list.html.j2" => "{{ m() }}",
+      })
+      File.read(File.join(output, "index.html")).should eq "m"
+    end
+  end
+
   describe "example site" do
     site = Sage::Builder.build(EXAMPLE, clean: true, log: IO::Memory.new)
     outdir = site.config.output_dir

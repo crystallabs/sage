@@ -41,8 +41,11 @@ module Sage
       getter vars : Hash(String, Crinja::Value)
       # Human-readable origin of the content, for error messages.
       getter origin : String
+      # Whether the same content will be processed again, as a layout is
+      # for every page, so that parsing it once is worth the memory.
+      getter? reused : Bool
 
-      def initialize(@site, @env, @page = nil, @vars = {} of String => Crinja::Value, @origin = "<string>")
+      def initialize(@site, @env, @page = nil, @vars = {} of String => Crinja::Value, @origin = "<string>", @reused = false)
       end
     end
 
@@ -53,7 +56,9 @@ module Sage
 
       # Convenience for text-to-text steps.
       def call_text(input : Bytes, ctx : Context, &block : String -> String) : Bytes
-        block.call(String.new(input)).to_slice
+        text = String.new(input)
+        raise Error.new("#{ctx.origin}: not valid UTF-8") unless text.valid_encoding?
+        block.call(text).to_slice
       end
 
       abstract def describe : String
